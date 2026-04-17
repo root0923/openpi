@@ -18,8 +18,12 @@ import openpi.models.pi0_config as pi0_config
 import openpi.models.pi0_fast as pi0_fast
 import openpi.models.tokenizer as _tokenizer
 import openpi.policies.aloha_policy as aloha_policy
+import openpi.policies.bi_so101_policy as bi_so101_policy
 import openpi.policies.droid_policy as droid_policy
 import openpi.policies.libero_policy as libero_policy
+import openpi.policies.realman_policy as realman_policy
+import openpi.policies.so101_ee_policy as so101_ee_policy
+import openpi.policies.so101_policy as so101_policy
 import openpi.shared.download as _download
 import openpi.shared.normalize as _normalize
 import openpi.training.droid_rlds_dataset as droid_rlds_dataset
@@ -67,6 +71,10 @@ class DataConfig:
     repo_id: str | None = None
     # Directory within the assets directory containing the data assets.
     asset_id: str | None = None
+    # Local root path for the dataset. If provided, will load from this path instead of HuggingFace.
+    root: str | None = None
+    # If True, will only use local files and not attempt to download from HuggingFace.
+    local_files_only: bool = False
     # Contains precomputed normalization stats. If None, normalization will not be performed.
     norm_stats: dict[str, _transforms.NormStats] | None = None
 
@@ -179,10 +187,13 @@ class DataConfigFactory(abc.ABC):
     def create_base_config(self, assets_dirs: pathlib.Path, model_config: _model.BaseModelConfig) -> DataConfig:
         repo_id = self.repo_id if self.repo_id is not tyro.MISSING else None
         asset_id = self.assets.asset_id or repo_id
+        base = self.base_config or DataConfig()
         return dataclasses.replace(
             self.base_config or DataConfig(),
             repo_id=repo_id,
             asset_id=asset_id,
+            root=base.root,  # Preserve root from base_config
+            local_files_only=base.local_files_only,  # Preserve local_files_only from base_config
             norm_stats=self._load_norm_stats(epath.Path(self.assets.assets_dir or assets_dirs), asset_id),
             use_quantile_norm=model_config.model_type != ModelType.PI0,
         )
@@ -352,6 +363,229 @@ class LeRobotLiberoDataConfig(DataConfigFactory):
             repack_transforms=repack_transform,
             data_transforms=data_transforms,
             model_transforms=model_transforms,
+        )
+
+
+@dataclasses.dataclass(frozen=True)
+class LeRobotSO101DataConfig(DataConfigFactory):
+    """
+    Data config for SO101 single-arm robot dataset from LeIsaac.
+
+    This config handles the mapping from LeRobot dataset format to OpenPI model format.
+    The SO101 robot has 6 joints and uses absolute joint position control.
+    """
+
+    # Default prompt for inference if not provided in the dataset
+    default_prompt: str | None = None
+    extra_delta_transform: bool = False
+
+    @override
+    def create(self, assets_dirs: pathlib.Path, model_config: _model.BaseModelConfig) -> DataConfig:
+        # Repack transform: map LeRobot dataset keys to OpenPI expected keys
+        # LeRobot uses dot notation (observation.images.front), OpenPI uses slash notation (observation/image)
+        repack_transform = _transforms.Group(
+            inputs=[
+                _transforms.RepackTransform(
+                    {
+                        "observation/image": "observation.images.front",
+                        "observation/wrist_image": "observation.images.wrist",
+                        "observation/state": "observation.state",
+                        "actions": "actions",
+                        "prompt": "task",
+                    }
+                )
+            ]
+        )
+
+        # Data transforms: convert between dataset format and model format
+        data_transforms = _transforms.Group(
+            inputs=[so101_policy.SO101Inputs(model_type=model_config.model_type)],
+            outputs=[so101_policy.SO101Outputs()],
+        )
+
+        if self.extra_delta_transform:
+            delta_action_mask = _transforms.make_bool_mask(5, -1)
+            data_transforms = data_transforms.push(
+                inputs=[_transforms.DeltaActions(delta_action_mask)],
+                outputs=[_transforms.AbsoluteActions(delta_action_mask)],
+            )
+        # Model transforms: tokenization, resizing, etc.
+        model_transforms = ModelTransformFactory(default_prompt=self.default_prompt)(model_config)
+
+        return dataclasses.replace(
+            self.create_base_config(assets_dirs, model_config),
+            repack_transforms=repack_transform,
+            data_transforms=data_transforms,
+            model_transforms=model_transforms,
+        )
+
+
+@dataclasses.dataclass(frozen=True)
+class LeRobotRealmanDataConfig(DataConfigFactory):
+    """Data config for Realman dual-arm robot (16 DOF: left 7 joints + 1 gripper + right 7 joints + 1 gripper).
+
+    Camera mapping (from convert_h5_to_lerobot.py):
+    - front: base camera (maps to base_0_rgb)
+    - wrist: left wrist camera (maps to left_wrist_0_rgb)
+    - chest: right wrist camera (maps to right_wrist_0_rgb) [optional]
+    """
+
+    default_prompt: str | None = None
+    # Local root path for the dataset. If provided, will load from this path instead of HuggingFace.
+    root: str | None = None
+    # If True, will only use local files and not attempt to download from HuggingFace.
+    local_files_only: bool = False
+    # If True, will use chest image as right wrist camera (3 cameras). If False, only use front and wrist (2 cameras).
+    use_chest_image: bool = True
+
+    @override
+    def create(self, assets_dirs: pathlib.Path, model_config: _model.BaseModelConfig) -> DataConfig:
+        # Build repack transform based on whether we use chest image
+        repack_dict = {
+            "observation/image": "observation.images.front",
+            "observation/wrist_image": "observation.images.wrist",
+            "observation/state": "observation.state",
+            "actions": "action",
+            "prompt": "task",
+        }
+
+        if self.use_chest_image:
+            repack_dict["observation/chest_image"] = "observation.images.chest"
+
+        repack_transform = _transforms.Group(inputs=[_transforms.RepackTransform(repack_dict)])
+
+        data_transforms = _transforms.Group(
+            inputs=[
+                realman_policy.RealmanInputs(model_type=model_config.model_type, use_chest_image=self.use_chest_image)
+            ],
+            outputs=[realman_policy.RealmanOutputs()],
+        )
+
+        model_transforms = ModelTransformFactory(default_prompt=self.default_prompt)(model_config)
+
+        return dataclasses.replace(
+            self.create_base_config(assets_dirs, model_config),
+            repack_transforms=repack_transform,
+            data_transforms=data_transforms,
+            model_transforms=model_transforms,
+            action_sequence_keys=("action",),  # ！！：LeRobot v2.1 dataset uses "action" (singular), not "actions"
+            root=self.root,
+            local_files_only=self.local_files_only,
+        )
+
+
+@dataclasses.dataclass(frozen=True)
+class LeRobotBiSO101DataConfig(DataConfigFactory):
+    """
+    Data config for BI-SO101 dual-arm robot dataset from LeIsaac.
+
+    This config handles the mapping from LeRobot dataset format to OpenPI model format.
+    The BI-SO101 robot has 12 joints (6 for each arm) and uses absolute joint position control.
+    """
+
+    # Default prompt for inference if not provided in the dataset
+    default_prompt: str | None = None
+    extra_delta_transform: bool = False
+
+    @override
+    def create(self, assets_dirs: pathlib.Path, model_config: _model.BaseModelConfig) -> DataConfig:
+        # Repack transform: map LeRobot dataset keys to OpenPI expected keys
+        # LeRobot uses dot notation (observation.images.front), OpenPI uses slash notation (observation/image)
+        repack_transform = _transforms.Group(
+            inputs=[
+                _transforms.RepackTransform(
+                    {
+                        "observation/image": "observation.images.global",
+                        "observation/left_wrist_image": "observation.images.left_handeye",
+                        "observation/right_wrist_image": "observation.images.right_handeye",
+                        "observation/state": "observation.state",
+                        "actions": "action",
+                        "prompt": "task",
+                    }
+                )
+            ]
+        )
+
+        # Data transforms: convert between dataset format and model format
+        data_transforms = _transforms.Group(
+            inputs=[bi_so101_policy.BiSO101Inputs(model_type=model_config.model_type)],
+            outputs=[bi_so101_policy.BiSO101Outputs()],
+        )
+
+        if self.extra_delta_transform:
+            # Apply delta transform to both arms (first 6 joints for left arm, next 6 for right arm)
+            delta_action_mask = _transforms.make_bool_mask(5, -1, 5, -1)
+            data_transforms = data_transforms.push(
+                inputs=[_transforms.DeltaActions(delta_action_mask)],
+                outputs=[_transforms.AbsoluteActions(delta_action_mask)],
+            )
+
+        # Model transforms: tokenization, resizing, etc.
+        model_transforms = ModelTransformFactory(default_prompt=self.default_prompt)(model_config)
+
+        return dataclasses.replace(
+            self.create_base_config(assets_dirs, model_config),
+            repack_transforms=repack_transform,
+            data_transforms=data_transforms,
+            model_transforms=model_transforms,
+            action_sequence_keys=("action",),  # ！！：LeRobot v2.1 dataset uses "action" (singular), not "actions"
+        )
+
+
+@dataclasses.dataclass(frozen=True)
+class LeRobotSO101EEDataConfig(DataConfigFactory):
+    """
+    Data config for SO101 single-arm robot dataset with end-effector control.
+
+    This config handles the mapping from LeRobot dataset format to OpenPI model format.
+    The SO101 robot uses 7-dim end-effector control (x, y, z, wx, wy, wz, gripper_pos).
+    """
+
+    # Default prompt for inference if not provided in the dataset
+    default_prompt: str | None = None
+    extra_delta_transform: bool = False
+
+    @override
+    def create(self, assets_dirs: pathlib.Path, model_config: _model.BaseModelConfig) -> DataConfig:
+        # Repack transform: map LeRobot dataset keys to OpenPI expected keys
+        # LeRobot uses dot notation (observation.images.handeye), OpenPI uses slash notation (observation/image)
+        repack_transform = _transforms.Group(
+            inputs=[
+                _transforms.RepackTransform(
+                    {
+                        "observation/image": "observation.images.global",
+                        "observation/wrist_image": "observation.images.handeye",
+                        "observation/state": "observation.state",
+                        "actions": "action",
+                        "prompt": "task",
+                    }
+                )
+            ]
+        )
+
+        # Data transforms: convert between dataset format and model format
+        data_transforms = _transforms.Group(
+            inputs=[so101_ee_policy.SO101EEInputs(model_type=model_config.model_type)],
+            outputs=[so101_ee_policy.SO101EEOutputs()],
+        )
+
+        if self.extra_delta_transform:
+            # Apply delta transform to end-effector actions (first 6 dims are pose, last is gripper)
+            delta_action_mask = _transforms.make_bool_mask(6, -1)
+            data_transforms = data_transforms.push(
+                inputs=[_transforms.DeltaActions(delta_action_mask)],
+                outputs=[_transforms.AbsoluteActions(delta_action_mask)],
+            )
+
+        # Model transforms: tokenization, resizing, etc.
+        model_transforms = ModelTransformFactory(default_prompt=self.default_prompt)(model_config)
+
+        return dataclasses.replace(
+            self.create_base_config(assets_dirs, model_config),
+            repack_transforms=repack_transform,
+            data_transforms=data_transforms,
+            model_transforms=model_transforms,
+            action_sequence_keys=("action",),  # LeRobot v2.1 dataset uses "action" (singular), not "actions"
         )
 
 
@@ -760,6 +994,139 @@ _CONFIGS = [
         weight_loader=weight_loaders.CheckpointWeightLoader("gs://openpi-assets/checkpoints/pi05_base/params"),
         pytorch_weight_path="/path/to/your/pytorch_weight_path",
         num_train_steps=30_000,
+    ),
+    #
+    # Fine-tuning SO101 configs.
+    #
+    # This config is for fine-tuning π₀.₅ on SO101 single-arm robot data from LeIsaac.
+    TrainConfig(
+        name="pi05_so101",
+        model=pi0_config.Pi0Config(
+            pi05=True,
+            # action_dim=6,  # SO101 has 6 joints
+            action_horizon=10,
+            discrete_state_input=False,
+            paligemma_variant="gemma_2b_lora",
+            action_expert_variant="gemma_300m_lora",
+        ),
+        data=LeRobotSO101DataConfig(
+            repo_id="EverNorif/so101_test_orange_pick",
+            default_prompt="Grab orange and place into plate",
+            extra_delta_transform=True,
+            base_config=DataConfig(
+                prompt_from_task=True,
+                local_files_only=True,
+                root="/home/ysy/.cache/huggingface/lerobot/EverNorif/so101_test_orange_pick",
+            ),
+        ),
+        batch_size=4,  # Reduce if GPU memory is limited
+        lr_schedule=_optimizer.CosineDecaySchedule(
+            warmup_steps=1_000,
+            peak_lr=5e-5,
+            decay_steps=30_000,
+            decay_lr=5e-5,
+        ),
+        optimizer=_optimizer.AdamW(clip_gradient_norm=1.0),
+        ema_decay=None,
+        weight_loader=weight_loaders.CheckpointWeightLoader("gs://openpi-assets/checkpoints/pi05_base/params"),
+        num_train_steps=20_000,
+        freeze_filter=pi0_config.Pi0Config(
+            pi05=True,
+            # action_dim=6,  # SO101 has 6 joints
+            action_horizon=10,
+            discrete_state_input=False,
+            paligemma_variant="gemma_2b_lora",
+            action_expert_variant="gemma_300m_lora",
+        ).get_freeze_filter(),
+    ),
+    #
+    # Fine-tuning Bi-SO101 configs.
+    #
+    # This config is for fine-tuning π₀.₅ on BI-SO101 dual-arm robot data from LeIsaac.
+    TrainConfig(
+        name="pi05_bi_so101",
+        model=pi0_config.Pi0Config(
+            pi05=True,
+            # action_dim=12,  # BI-SO101 has 12 joints (6 for each arm)
+            action_horizon=10,
+            discrete_state_input=False,
+            paligemma_variant="gemma_2b_lora",
+            action_expert_variant="gemma_300m_lora",
+        ),
+        data=LeRobotBiSO101DataConfig(
+            repo_id="Jezetek/Huaneng1",  # Replace with your actual dataset repo
+            default_prompt="Open the protective cover, press the button, and then close the protective cover",
+            extra_delta_transform=True,
+            base_config=DataConfig(
+                prompt_from_task=True,
+                local_files_only=True,
+                root="/home/ysy/.cache/huggingface/lerobot/Jezetek/Huaneng1",  # Replace with your actual dataset path
+            ),
+        ),
+        batch_size=4,  # Reduce if GPU memory is limited
+        lr_schedule=_optimizer.CosineDecaySchedule(
+            warmup_steps=1_000,
+            peak_lr=5e-5,
+            decay_steps=30_000,
+            decay_lr=5e-5,
+        ),
+        optimizer=_optimizer.AdamW(clip_gradient_norm=1.0),
+        ema_decay=None,
+        weight_loader=weight_loaders.CheckpointWeightLoader("gs://openpi-assets/checkpoints/pi05_base/params"),
+        num_train_steps=20_000,
+        freeze_filter=pi0_config.Pi0Config(
+            pi05=True,
+            # action_dim=12,  # BI-SO101 has 12 joints (6 for each arm)
+            action_horizon=10,
+            discrete_state_input=False,
+            paligemma_variant="gemma_2b_lora",
+            action_expert_variant="gemma_300m_lora",
+        ).get_freeze_filter(),
+    ),
+    TrainConfig(
+        name="pi05_so101_ee",
+        model=pi0_config.Pi0Config(pi05=True, action_horizon=10, discrete_state_input=False),
+        data=LeRobotSO101EEDataConfig(
+            repo_id="Jezetek/single_open_close_ee",
+            default_prompt="Open the electrical panel door and close the door",
+            base_config=DataConfig(
+                prompt_from_task=True,
+                local_files_only=True,
+                root="/home/ysy/.cache/huggingface/lerobot/Jezetek/single_open_close_ee",
+            ),
+            extra_delta_transform=True,
+        ),
+        batch_size=8,
+        lr_schedule=_optimizer.CosineDecaySchedule(
+            warmup_steps=1_000,
+            peak_lr=5e-5,
+            decay_steps=30_000,
+            decay_lr=5e-5,
+        ),
+        optimizer=_optimizer.AdamW(clip_gradient_norm=1.0),
+        ema_decay=0.999,
+        weight_loader=weight_loaders.CheckpointWeightLoader("gs://openpi-assets/checkpoints/pi05_base/params"),
+        num_train_steps=20_000,
+    ),
+    #
+    # Realman dual-arm configs (16 DOF: left 7 joints + 1 gripper + right 7 joints + 1 gripper)
+    #
+    TrainConfig(
+        name="pi05_realman",
+        model=pi0_config.Pi0Config(pi05=True, action_horizon=50, discrete_state_input=False),
+        data=LeRobotRealmanDataConfig(
+            repo_id="realman_single_arm/20260415",
+            default_prompt="Open the door",
+            root="/home/ysy/data/lerobot_datasets/20260415",
+            local_files_only=True,
+            use_chest_image=False,
+        ),
+        batch_size=1,
+        lr_schedule=_optimizer.CosineDecaySchedule(warmup_steps=1_000, peak_lr=5e-5, decay_steps=30_000, decay_lr=5e-5),
+        optimizer=_optimizer.AdamW(clip_gradient_norm=1.0),
+        ema_decay=0.999,
+        weight_loader=weight_loaders.CheckpointWeightLoader("gs://openpi-assets/checkpoints/pi05_base/params"),
+        num_train_steps=20_000,
     ),
     #
     # Fine-tuning Aloha configs.

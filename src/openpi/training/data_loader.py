@@ -137,12 +137,21 @@ def create_torch_dataset(
     if repo_id == "fake":
         return FakeDataset(model_config, num_samples=1024)
 
-    dataset_meta = lerobot_dataset.LeRobotDatasetMetadata(repo_id)
+    # When using local files only, we need to ensure no network access
+    # Set force_cache_sync=False to prevent downloading from Hub
+    dataset_meta = lerobot_dataset.LeRobotDatasetMetadata(
+        repo_id,
+        root=data_config.root,
+        force_cache_sync=False if data_config.local_files_only else not data_config.local_files_only,
+    )
     dataset = lerobot_dataset.LeRobotDataset(
         data_config.repo_id,
         delta_timestamps={
             key: [t / dataset_meta.fps for t in range(action_horizon)] for key in data_config.action_sequence_keys
         },
+        root=data_config.root,
+        force_cache_sync=False if data_config.local_files_only else not data_config.local_files_only,
+        download_videos=not data_config.local_files_only,
     )
 
     if data_config.prompt_from_task:
